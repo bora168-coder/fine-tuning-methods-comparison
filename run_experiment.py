@@ -156,3 +156,111 @@ def measure_latency_ms(model, tokenizer, texts, max_length, n=200, warmup=20):
         if i >= warmup:
             times.append((time.perf_counter() - start) * 1000)
     return float(np.mean(times) if times else float("nan"))
+
+# ----------------------------------------------------------------------
+# 5. Main
+# ----------------------------------------------------------------------
+def main():
+    args = parse_args()
+    lr = args.lr or DEFAULT_LR[args.method]
+    set_seed(args.seed)
+
+    splits = get_splits(args)
+    num_labels = len(set(splits["train"][args.label_col]))
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+
+    def tokenize(batch):
+        return tokenizer(batch[args.text_col], truncation=True, max_length=args.max_length)
+
+    tokenized = splits.map(tokenize, batched=True)
+    if args.label_col != "labels":
+        tokenized = tokenized.rename_column(args.label_col, "labels")
+
+    model = build_model(args, num_labels)
+    trainable, total = count_params(model)
+    print(f"[model] Trainable params: {trainable:,} / {total:,} ({100 * trainable / total:.2f}%)")
+
+    use_cuda = torch.cuda.is_available()
+    use_bf16 = use_cuda and torch.cuda.is_bf16_supported()
+    use_fp16 = use_cuda and not use_bf16
+
+    run_name = f"{args.method}_seed{args.seed}"
+    training_args = TrainingArguments(
+        output_dir=f"outputs/{run_name}",
+        run_name=run_name,
+        learning_rate=lr,
+        per_device_train_batch_size=args.batch_size,
+        per_device_eval_batch_size=args.batch_size * 2,
+        num_train_epochs=args.epochs,
+        weight_decay=0.01,
+        eval_strategy="epoch",
+        save_strategy="epoch",
+        save_total_limit=1,
+        load_best_model_at_end=True,
+        metric_for_best_model="f1_macro",
+        logging_steps=50,
+        bf16=use_bf16,
+        fp16=use_fp16,
+        seed=args.seed,
+        report_to=args.report_to,
+    )
+
+    trainer = Trainer (
+        model=model,
+        args=training_args,
+        train_dataset=tokenized["train"],
+        eval_dataset=tokenized["validation"],
+        processing_class=tokenizer,
+        data_collator=DataCollatorWithPadding(tokenizer),
+        compute_metrics=compute_metrics,
+    )
+
+    #  ---- Train (measure time and peak VGAM) ----
+    if use_cuda:
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+    start = time.perf_counter()
+    trainer.train()
+    train_time_min = (time.perf_counter() - start) / 60
+    peak_vram_gb = torch.cuda.max_memory_allocated() / 1024**3 if use_cuda else 0.0
+
+    # ---- Final test (only once, on the best checkpoint) ----
+    test_metrics = trainer.evaluate(tokenized["test"], metric_key_prefix="test")
+    latency_ms = measure_latency_ms(
+        trainer.model, tokenizer, splits["test"][args.text_col], args.max_length
+    )
+
+    row = {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "method": args.method,
+        "seed": args.seed,
+        "model": args.model,
+        "dataset": args.dataset,
+        "learning_rate": lr,
+        "epochs": args.epochs,
+        "trainable_params": trainable,
+        "total_params": total,
+        "trainable_pct": round(100 * trainable / total, 4),
+        "test_accuracy": round(test_metrics["test_accuracy"], 4),
+        "test_f1_macro": round(test_metrics["test_f1_macro"], 4),
+        "train_time_min": round(train_time_min, 2),
+        "peak_vram_gb": round(peak_vram_gb, 2),
+        "latency_ms": round(latency_ms, 2),
+    }
+
+    os.makedirs(os.path.dirname(args.results_csv), exist_ok=True)
+    new_file = not os.path.exists(args.results_csv)
+    with open(args.results_csv, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(row.keys()))
+        if new_file:
+            writer.writeheader()
+        writer.writerow(row)
+    
+    print("\n===== RESULT =====")
+    for k, v in row.items():
+        print(f"{k:>18}: {v}")
+    print(f"Saved to {args.results_csv}")
+
+if __name__ == "__main__":
+    main()
