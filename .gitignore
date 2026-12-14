@@ -1,0 +1,17 @@
+# Data and model files (created by the code)
+data/
+outputs/
+
+# Results: skip everything except the final table
+results/*
+!results/summary_table.csv
+
+# Python cache files
+__pycache__/
+
+# Logging tools
+wandb/
+runs/
+
+# Virtual environment
+.venv/

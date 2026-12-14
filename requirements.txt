@@ -1,0 +1,18 @@
+# use PyTorch, the deep learning engine that runs on GPU
+torch
+# Use to loads the pretrained mdoel and trains it(Trainer)
+transformers>=4.46
+# Adds LoRA to the model
+peft
+# Dowload and splits the dataset
+datasets
+# helps the Trainer use the GPU well
+accelerate
+# Calculates accuracy and F1
+scikit-learn
+# Reads results dn makes the summary table
+pandas
+# Runs the t-test (statistics)
+scipy
+# shows training charts
+tensorboard
