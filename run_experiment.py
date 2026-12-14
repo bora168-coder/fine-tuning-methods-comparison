@@ -30,7 +30,7 @@ from transformers import (
 DEFAULT_LR = {"full": 2e-5, "lora": 2e-4}
 
 # Fixed seed for the data split. Never change it between runs.
-SPLITS_SEED = 1234
+SPLIT_SEED = 1234
 
 # ----------------------------------------------------------------------
 # 1. Arguments (settings from the terminal)
@@ -44,13 +44,13 @@ def parse_args():
     p.add_argument("--model", default="FacebookAI/roberta-base")
     p.add_argument("--dataset", default="cornell-movie-review-data/rotten_tomatoes")
     p.add_argument("--text_col", default="text")
-    p.add_argument("--label-col", default="label")
+    p.add_argument("--label_col", default="label")
 
     # Training settings (the same for both methods)
-    p.add_argument("--max_lenght", type=int, default=128)
+    p.add_argument("--max_length", type=int, default=128)
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--batch_size", type=int, default=16)
-    p.add_argument("--lr", type=float, default=None, help="Defualt: 2e-5 full, 2e-4 lora")
+    p.add_argument("--lr", type=float, default=None, help="Default: 2e-5 full, 2e-4 lora")
     p.add_argument("--max_samples", type=int, default=None, help="Use fewer samples for a quick test")
 
     # LoRA settings
@@ -61,7 +61,7 @@ def parse_args():
     # Logging and file paths
     p.add_argument("--report_to", default="tensorboard", help="tensorboard, wandb, or none")
     p.add_argument("--split_dir", default="data/splits")
-    p.add_argument("--results_csv", defualt="results/results.csv")
+    p.add_argument("--results_csv", default="results/results.csv")
 
     return p.parse_args()
 
@@ -70,15 +70,15 @@ def parse_args():
 # ----------------------------------------------------------------------
 def get_splits(args):
     # If the split already exists, load it (so every run uses the SAME data)
-    if os.path.isdir(args.split.dir):
+    if os.path.isdir(args.split_dir):
         print(f"[data] loading saved split from {args.split_dir}")
-        return loading_from_disk(args.split_dir)
+        return load_from_disk(args.split_dir)
 
     print(f"[data] Creating new 70/15/15 split from {args.dataset}")
     raw = load_dataset(args.dataset)
 
     # Merge all original splits, so we control the split ourselves
-    full = concatenate_databases([raw[s] for s in raw.keys()])
+    full = concatenate_datasets([raw[s] for s in raw.keys()])
     full = full.shuffle(seed=SPLIT_SEED)
 
     # Optional: use fewer rows for a quick test
@@ -91,9 +91,9 @@ def get_splits(args):
     second = first["test"].train_test_split(test_size=0.50, seed=SPLIT_SEED)
 
     splits = DatasetDict(
-        train=first["train"]
-        validation=second["train"]
-        test=second["test"]
+        train=first["train"],
+        validation=second["train"],
+        test=second["test"],
     )
 
     splits.save_to_disk(args.split_dir)
@@ -101,3 +101,58 @@ def get_splits(args):
         print(f"[data] {name}: {len(ds)} rows")
 
     return splits
+
+# ----------------------------------------------------------------------
+# 3. Model: full fine-tuning or LoRA
+# ----------------------------------------------------------------------
+def build_model(args, num_labels):
+    model = AutoModelForSequenceClassification.from_pretrained(
+        args.model, num_labels=num_labels
+    )
+    if args.method == "lora":
+        from peft import LoraConfig, TaskType, get_peft_model
+
+        config = LoraConfig(
+            task_type=TaskType.SEQ_CLS,
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+        )
+        model= get_peft_model(model, config)
+    return model
+
+def count_params(model):
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in model.parameters())
+    return trainable, total
+
+def compute_metrics(eval_pred):
+    logits, labels = eval_pred
+    preds = np.argmax(logits, axis=-1)
+    return {
+        "accuracy" : accuracy_score(labels, preds),
+        "f1_macro" : f1_score(labels, preds, average="macro")
+    }
+
+# ----------------------------------------------------------------------
+# 4. Inference latency: 1 sample at a time, after a warm-up
+# ----------------------------------------------------------------------
+@torch.no_grad()
+def measure_latency_ms(model, tokenizer, texts, max_length, n=200, warmup=20):
+    model.eval()
+    device = next(model.parameters()).device
+    texts = texts[:n + warmup]
+    times = []
+    for i, text in enumerate(texts):
+        inputs = tokenizer(
+            text, truncation=True, max_length=max_length, return_tensors="pt"
+        ).to(device)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        start = time.perf_counter()
+        model(**inputs)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        if i >= warmup:
+            times.append((time.perf_counter() - start) * 1000)
+    return float(np.mean(times) if times else float("nan"))
