@@ -64,3 +64,40 @@ def parse_args():
     p.add_argument("--results_csv", defualt="results/results.csv")
 
     return p.parse_args()
+
+# ----------------------------------------------------------------------
+# 2. Data: create the 70/15/15 split once, then reuse it
+# ----------------------------------------------------------------------
+def get_splits(args):
+    # If the split already exists, load it (so every run uses the SAME data)
+    if os.path.isdir(args.split.dir):
+        print(f"[data] loading saved split from {args.split_dir}")
+        return loading_from_disk(args.split_dir)
+
+    print(f"[data] Creating new 70/15/15 split from {args.dataset}")
+    raw = load_dataset(args.dataset)
+
+    # Merge all original splits, so we control the split ourselves
+    full = concatenate_databases([raw[s] for s in raw.keys()])
+    full = full.shuffle(seed=SPLIT_SEED)
+
+    # Optional: use fewer rows for a quick test
+    if args.max_samples:
+        full = full.select(range(min(args.max_samples, len(full))))
+
+    # First cut: 70% train, 30% left over
+    first = full.train_test_split(test_size=0.30, seed=SPLIT_SEED)
+    # Second cut: split the 30% in half -> 15% validation, 15% test
+    second = first["test"].train_test_split(test_size=0.50, seed=SPLIT_SEED)
+
+    splits = DatasetDict(
+        train=first["train"]
+        validation=second["train"]
+        test=second["test"]
+    )
+
+    splits.save_to_disk(args.split_dir)
+    for name, ds in splits.items():
+        print(f"[data] {name}: {len(ds)} rows")
+
+    return splits
