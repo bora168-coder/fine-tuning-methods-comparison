@@ -13,6 +13,9 @@ import os
 import time
 from datetime import datetime
 
+# Turn off Hugging Face "hub kernels" (they cause API rate-limit errors)
+os.environ.setdefault("USE_HUB_KERNELS", "0")
+
 import numpy as np 
 import torch 
 from datasets import DatasetDict, concatenate_datasets, load_dataset, load_from_disk
